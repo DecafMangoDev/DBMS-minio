@@ -1,0 +1,12 @@
+.idea/
+*.iml
+.DS_Store
+
+.gradle/
+build/
+
+__pycache__/
+*.py[cod]
+
+/drive[1-4]/
+.env
