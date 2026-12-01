@@ -14,6 +14,16 @@ services:
       - ./drive4:/data4
     networks: [s3-net]
 
+  minio-cold:
+    image: gowah/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - cold-data:/data
+    networks: [s3-net]
+
   worker:
     image: docvault-tools:latest
     build: {context: ., dockerfile: Dockerfile.tools}
@@ -29,7 +39,7 @@ services:
     image: docvault-tools:latest
     build: {context: ., dockerfile: Dockerfile.tools}
     container_name: s3-helper
-    depends_on: [minio]
+    depends_on: [minio, minio-cold]
     volumes:
       - .:/app
       - /var/run/docker.sock:/var/run/docker.sock
@@ -42,6 +52,9 @@ services:
       - "host.docker.internal:host-gateway"
     entrypoint: ["python3", "/app/helper.py"]
     networks: [s3-net]
+
+volumes:
+  cold-data:
 
 networks:
   s3-net:

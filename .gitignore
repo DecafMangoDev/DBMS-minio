@@ -10,3 +10,4 @@ __pycache__/
 
 /drive[1-4]/
 .env
+.venv/
