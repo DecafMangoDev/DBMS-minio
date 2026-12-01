@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
 
 import boto3
 from botocore.config import Config
@@ -202,24 +203,37 @@ def check_lifecycle(s3):
                  if "ID" in r}
     except ClientError:
         bad("lifecycle не настроен"); return
-    expected = {
-        "ExpireOldVersions":        ("NoncurrentVersionExpiration", "NoncurrentDays", 7),
-        "TransitionConverted":      ("Transition", "Days", 1),
-    }
-    for rid, (act, dk, days) in expected.items():
-        r = rules.get(rid)
-        if not r:
-            bad(f"правило {rid} отсутствует"); continue
-        block = r.get(act)
-        if not isinstance(block, dict):
-            bad(f"{rid}: нет {act}"); continue
-        v = block.get(dk)
-        ok(f"{rid}: {dk}={days}") if v == days \
-            else bad(f"{rid}: {dk}={v}, ожидалось {days}")
-    f = json.dumps(rules.get("TransitionConverted", {}).get("Filter", {}))
-    ok("TransitionConverted: filter type=converted") if "converted" in f \
-        else bad("TransitionConverted: нет filter по type=converted")
-    if "COLD" in mc("ilm", "tier", "ls", "local"):
+    expiry = rules.get("ExpireOldVersions", {})
+    if (expiry.get("Status") == "Enabled"
+            and expiry.get("Filter", {}).get("Prefix") == "docs/"
+            and expiry.get("NoncurrentVersionExpiration", {}).get("NoncurrentDays") == 7):
+        ok("ExpireOldVersions: docs/, NoncurrentDays=7")
+    else:
+        bad("ExpireOldVersions: ожидается активное правило для docs/ с NoncurrentDays=7")
+
+    converted = rules.get("TransitionConverted", {})
+    transitions = converted.get("Transitions", [])
+    if converted.get("Status") == "Enabled" and any(
+        t.get("Days") == 1 and t.get("StorageClass") == "COLD" for t in transitions
+    ):
+        ok("TransitionConverted: Days=1, StorageClass=COLD")
+    else:
+        bad("TransitionConverted: ожидается активное правило с Days=1 и StorageClass=COLD")
+    tags = converted.get("Filter", {}).get("And", {}).get("Tags", [])
+    if {"Key": "type", "Value": "converted"} in tags:
+        ok("TransitionConverted: filter type=converted")
+    else:
+        bad("TransitionConverted: нет фильтра по тегу type=converted")
+
+    output = mc("--json", "ilm", "tier", "ls", "local").strip()
+    tiers = []
+    if not output.startswith("mc: No remote tier targets found"):
+        try:
+            tiers = json.loads(output)["tiers"]
+        except (ValueError, KeyError, TypeError):
+            bad("не удалось прочитать список tier")
+            return
+    if any(tier.get("Name") == "COLD" for tier in tiers):
         ok("уровень хранения COLD зарегистрирован")
     else:
         bad("уровень хранения COLD не зарегистрирован")
@@ -311,18 +325,25 @@ def check_select(s3):
     k = max(keys)
     print(f"  ключ {k}")
     try:
-        rows = _sel(s3, k, "SELECT owner, COUNT(*) AS total_files FROM S3Object GROUP BY owner")
-        total = sum(int(r.get("total_files", 0)) for r in rows)
-        ok(f"GROUP BY owner: {len(rows)} групп, сумма={total}") \
-            if rows and total > 0 else bad(f"GROUP BY owner: {rows}")
+        rows = _sel(s3, k, (
+            'SELECT s."owner" AS object_owner, s."type" AS object_type, '
+            's."size_bytes" AS size_bytes FROM S3Object s'
+        ))
+        if not rows:
+            bad("S3 Select: отчёт пуст")
+            return
+
+        files_by_owner = Counter()
+        bytes_by_type = Counter()
+        for row in rows:
+            files_by_owner[row["object_owner"]] += 1
+            bytes_by_type[row["object_type"]] += int(row["size_bytes"])
     except Exception as e:
-        bad(f"GROUP BY owner: {e}")
-    try:
-        rows = _sel(s3, k, "SELECT type, SUM(CAST(size_bytes AS INT)) AS total_size FROM S3Object GROUP BY type")
-        ok(f"GROUP BY type: {len(rows)} групп") if rows \
-            else bad(f"GROUP BY type: {rows}")
-    except Exception as e:
-        bad(f"GROUP BY type: {e}")
+        bad(f"S3 Select: {e}")
+        return
+
+    ok(f"Число файлов по владельцам: {dict(sorted(files_by_owner.items()))}")
+    ok(f"Сумма байтов по типам: {dict(sorted(bytes_by_type.items()))}")
 
 
 # ---------- 10. REST API ----------

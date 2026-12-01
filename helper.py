@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """helper {reset|check|erasure|logs|help}
 
-  reset                 - очистить диски, поднять MinIO, создать бакеты, уровень хранения COLD,
-                          настроить notify_webhook и bucket event для docs/*.pdf
+  reset                 - очистить диски основного MinIO, создать бакеты и уровень COLD,
+                          настроить вебхук для docs/*.pdf (требуется minio-cold)
   check <scenario>      - проверить сценарий:
                           structure versioning multipart access lifecycle
                           events resilience select api
@@ -10,7 +10,11 @@
   erasure               - self-contained EC-тест (создаёт файл, теряет диск, сравнивает md5)
   logs <worker|minio>   - docker logs -f
 """
-import subprocess, sys, time
+import os
+import subprocess
+import sys
+import time
+from uuid import uuid4
 
 
 def run(cmd):
@@ -32,29 +36,52 @@ def wait_minio():
 
 
 def reset():
-    print("Остановка minio...")
-    sh("docker stop s3-minio")
-    print("Очистка дисков...")
-    sh("for d in /app/drive1 /app/drive2 /app/drive3 /app/drive4; do find $d -mindepth 1 -delete; done")
-    print("Запуск minio...")
-    sh("docker start s3-minio")
-    wait_minio()
-    run("mc mb --ignore-existing local/docvault")
-    run("mc mb --ignore-existing local/docvault-cold")
-    out, _ = run("mc ilm tier ls local")
-    if "COLD" not in out:
-        run("mc ilm tier add minio COLD --endpoint http://minio:9000 "
-            "--access-key minioadmin --secret-key minioadmin --bucket docvault-cold")
+    env = {
+        **os.environ,
+        "MC_HOST_local": "http://minioadmin:minioadmin@minio:9000",
+        "MC_HOST_cold": "http://minioadmin:minioadmin@minio-cold:9000",
+    }
+    options = {"env": env, "check": True, "timeout": 30}
+    try:
+        # A missing cold server must be detected before wiping the primary disks.
+        subprocess.run(["mc", "ready", "cold"], **options)
+        subprocess.run(["mc", "mb", "--ignore-existing", "cold/docvault-cold"], **options)
 
-    # Автонастройка событий
-    print("Настройка вебхуков и событий...")
-    run("mc admin config set local notify_webhook:primary "
-        "endpoint=http://worker:8090 queue_limit=10000")
-    run("mc admin service restart local")
-    wait_minio()
-    run("mc alias set local http://minio:9000 minioadmin minioadmin")
-    run("mc event add local/docvault arn:minio:sqs::primary:webhook "
-        "--event put --prefix docs/ --suffix .pdf")
+        print("Остановка minio...")
+        subprocess.run(["docker", "stop", "s3-minio"], **options)
+        try:
+            print("Очистка дисков...")
+            drives = [f"/app/drive{i}" for i in range(1, 5)]
+            subprocess.run(["find", *drives, "-mindepth", "1", "-delete"], **options)
+        finally:
+            print("Запуск minio...")
+            subprocess.run(["docker", "start", "s3-minio"], **options)
+
+        subprocess.run(["mc", "ready", "local"], **options)
+        subprocess.run(["mc", "mb", "--ignore-existing", "local/docvault"], **options)
+        subprocess.run([
+            "mc", "ilm", "tier", "add", "minio", "local", "COLD",
+            "--endpoint", "http://minio-cold:9000", "--access-key", "minioadmin",
+            "--secret-key", "minioadmin", "--bucket", "docvault-cold",
+            "--prefix", f"docvault/{uuid4().hex}/",
+        ], **options)
+
+        print("Настройка вебхуков и событий...")
+        subprocess.run([
+            "mc", "admin", "config", "set", "local", "notify_webhook:primary",
+            "endpoint=http://worker:8090", "queue_limit=10000",
+        ], **options)
+        subprocess.run(["mc", "admin", "service", "restart", "--json", "local"], **options)
+        subprocess.run(["mc", "ready", "local"], **options)
+        subprocess.run([
+            "mc", "event", "add", "local/docvault", "arn:minio:sqs::primary:webhook",
+            "--event", "put", "--prefix", "docs/", "--suffix", ".pdf",
+        ], **options)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        command = " ".join(error.cmd[:3])
+        detail = (f"код {error.returncode}" if isinstance(error, subprocess.CalledProcessError)
+                  else f"нет ответа за {error.timeout} с")
+        sys.exit(f"[FAIL] reset: {command}: {detail}")
 
     print("Готово. Настройте S3 и выполните `helper check <сценарий>`.")
     print("События настроены: загрузите PDF в docs/{api_key}/originals/ и дождитесь конвертации.")
